@@ -1,0 +1,538 @@
+//! Scriptosyne writable optical storage CLI (`scs`).
+//!
+//! Provides complete CLI equivalents for all Finder/FUSE operations,
+//! automatic & manual import organization, capacity reporting, safe 9-step
+//! optical disc commits, interrupted-operation recovery, and safe ejection.
+
+use scriptosyne::{
+    capacity::CapacityReport,
+    classify::ImportMode,
+    fuse_worker::run_stdio_worker,
+    manifest::{EntryKind, MediaProfile},
+    optical::{
+        execute_safe_commit, recover_interrupted_commit, safe_eject, CommitOptions,
+        LinuxOpticalBackend, MacOsDrutilBackend, RecordingBackend, SimulatedOpticalBackend,
+    },
+    overlay::Overlay,
+    Result,
+};
+use std::{
+    env, fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn usage() -> &'static str {
+    "\
+Scriptosyne Writable Optical Storage CLI (scs)
+
+Usage:
+  scs [--workspace DIR] <command> [args...]
+
+Workspace & Disc Identity:
+  init [--label NAME] [--media dvd-rw-8cm|dvd-rw-12cm]
+      Initialize a new persistent writable optical volume with a unique disc_id.
+  attach ARCHIVE.scs
+      Attach a persistent writable overlay to an existing Scriptosyne v2 archive.
+  status
+      Show disc identity, generation, pending changes, and any interrupted transaction.
+
+File & Folder Operations (CLI equivalents to Finder/macFUSE):
+  ls [VPATH]
+  stat VPATH
+  cat VPATH
+  write VPATH [HOST_FILE | -]
+  mkdir VPATH
+  mv FROM_VPATH TO_VPATH
+  rm [-r] VPATH
+
+Import & Organization:
+  import [--mode auto|preserve|manual] [--dest FOLDER] HOST_PATH
+      Import a file or entire directory tree without overwriting conflicts.
+
+Capacity, Commit, Recovery & Ejection:
+  capacity [--json]
+      Report measured archive consumption and estimated pending commit size.
+  commit [--backend macos|linux|sim] [--device DEV|SIM_FILE] [--archive-dir DIR] [--confirm-record]
+      Execute the 9-step safe optical disc commit workflow.
+  recover
+      Inspect and recover from an interrupted commit transaction.
+  eject [--backend macos|linux|sim] [--device DEV|SIM_FILE] [--force]
+      Safely eject optical media (warns on uncommitted changes; blocks during burn).
+
+Finder / FUSE Integration:
+  mount MOUNTPOINT
+      Mount the writable overlay via scs-mount-fuse (macFUSE on macOS, libfuse on Linux).
+  fuse-worker
+      Internal stdio JSON-RPC worker invoked by scs-mount-fuse.
+"
+}
+
+fn main() -> Result {
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        print!("{}", usage());
+        return Ok(());
+    }
+
+    let mut workspace: Option<PathBuf> = None;
+    if args.len() >= 2 && (args[0] == "--workspace" || args[0] == "-w") {
+        workspace = Some(PathBuf::from(&args[1]));
+        args.drain(0..2);
+    }
+
+    let ws_dir = workspace.unwrap_or_else(|| Overlay::default_state_base().join("default"));
+    if args.is_empty() {
+        return Err(usage().into());
+    }
+
+    let cmd = args[0].as_str();
+    let rest = &args[1..];
+
+    match cmd {
+        "init" => cmd_init(&ws_dir, rest),
+        "attach" => cmd_attach(&ws_dir, rest),
+        "status" => cmd_status(&ws_dir),
+        "ls" => cmd_ls(&ws_dir, rest),
+        "stat" => cmd_stat(&ws_dir, rest),
+        "cat" => cmd_cat(&ws_dir, rest),
+        "write" => cmd_write(&ws_dir, rest),
+        "mkdir" => cmd_mkdir(&ws_dir, rest),
+        "mv" => cmd_mv(&ws_dir, rest),
+        "rm" => cmd_rm(&ws_dir, rest),
+        "import" => cmd_import(&ws_dir, rest),
+        "capacity" => cmd_capacity(&ws_dir, rest),
+        "commit" => cmd_commit(&ws_dir, rest),
+        "recover" => cmd_recover(&ws_dir),
+        "eject" => cmd_eject(&ws_dir, rest),
+        "mount" => cmd_mount(&ws_dir, rest),
+        "fuse-worker" => {
+            let mut overlay = Overlay::open_existing(&ws_dir)?;
+            run_stdio_worker(&mut overlay)
+        }
+        other => Err(format!("Unknown command '{other}'. Run `scs --help`.").into()),
+    }
+}
+
+fn cmd_init(ws: &Path, args: &[String]) -> Result {
+    let mut label = "Scriptosyne".to_string();
+    let mut media = MediaProfile::dvd_rw_8cm();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--label" => {
+                i += 1;
+                label = args.get(i).ok_or("--label requires a value")?.clone();
+            }
+            "--media" => {
+                i += 1;
+                let m = args.get(i).ok_or("--media requires a value")?.as_str();
+                media = match m {
+                    "dvd-rw-8cm" => MediaProfile::dvd_rw_8cm(),
+                    "dvd-rw-12cm" => MediaProfile::dvd_rw_12cm(),
+                    other => return Err(format!("Unknown media profile: {other}").into()),
+                };
+            }
+            other => return Err(format!("Unknown option for init: {other}").into()),
+        }
+        i += 1;
+    }
+    let overlay = Overlay::init_new(ws, &label, media)?;
+    println!("Initialized Scriptosyne writable volume:");
+    println!("  Workspace: {}", overlay.root.display());
+    println!("  Disc ID:   {}", overlay.state.disc_id);
+    println!("  Label:     {}", overlay.state.volume_label);
+    println!(
+        "  Media:     {} ({} bytes)",
+        overlay.state.media.name, overlay.state.media.capacity_bytes
+    );
+    Ok(())
+}
+
+fn cmd_attach(ws: &Path, args: &[String]) -> Result {
+    let archive = args
+        .first()
+        .ok_or("Usage: scs attach ARCHIVE.scs")?;
+    let overlay = Overlay::open_with_archive(ws, Path::new(archive))?;
+    println!(
+        "Attached workspace {} to disc '{}' (generation {})",
+        overlay.root.display(),
+        overlay.state.disc_id,
+        overlay.state.base_generation
+    );
+    Ok(())
+}
+
+fn cmd_status(ws: &Path) -> Result {
+    let overlay = Overlay::open_existing(ws)?;
+    let summary = overlay.pending_summary();
+    println!("Workspace:   {}", overlay.root.display());
+    println!("Disc ID:     {}", overlay.state.disc_id);
+    println!("Label:       {}", overlay.state.volume_label);
+    println!("Generation:  {}", overlay.state.base_generation);
+    println!(
+        "Base archive:{}",
+        overlay
+            .state
+            .base_archive_path
+            .as_ref()
+            .map(|p| format!(" {}", p.display()))
+            .unwrap_or_else(|| " (none yet — generation 0)".into())
+    );
+    println!(
+        "Pending:     {} total ({} added, {} modified, {} deleted, {} metadata-only moves)",
+        summary.total_changes(),
+        summary.added,
+        summary.modified,
+        summary.deleted,
+        summary.metadata_moves
+    );
+    if let Some(tx) = scriptosyne::optical::CommitTransaction::load(&overlay)? {
+        println!(
+            "WARNING: Active/interrupted commit transaction '{}' at phase '{}'. Run `scs recover`.",
+            tx.tx_id,
+            tx.phase.as_str()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_ls(ws: &Path, args: &[String]) -> Result {
+    let overlay = Overlay::open_existing(ws)?;
+    let target = args.first().map(|s| s.as_str()).unwrap_or("");
+    let items = overlay.list_dir(target)?;
+    for e in items {
+        let k = match e.kind {
+            EntryKind::Dir => "d",
+            EntryKind::File => "f",
+        };
+        println!("{k}\t{:>10}\t{}\t{}", e.size, e.placement.as_str(), e.path);
+    }
+    Ok(())
+}
+
+fn cmd_stat(ws: &Path, args: &[String]) -> Result {
+    let target = args.first().ok_or("Usage: scs stat VPATH")?;
+    let overlay = Overlay::open_existing(ws)?;
+    let entry = overlay
+        .stat(target)?
+        .ok_or_else(|| format!("Not found: {target}"))?;
+    println!("Path:      {}", if entry.path.is_empty() { "/" } else { &entry.path });
+    println!("Kind:      {}", entry.kind.as_str());
+    println!("Size:      {} bytes", entry.size);
+    println!("Placement: {}", entry.placement.as_str());
+    if let Some(h) = entry.object_sha256 {
+        println!("SHA-256:   {h}");
+    }
+    Ok(())
+}
+
+fn cmd_cat(ws: &Path, args: &[String]) -> Result {
+    let target = args.first().ok_or("Usage: scs cat VPATH")?;
+    let overlay = Overlay::open_existing(ws)?;
+    let data = overlay.read_file(target)?;
+    io::stdout().write_all(&data)?;
+    Ok(())
+}
+
+fn cmd_write(ws: &Path, args: &[String]) -> Result {
+    let vpath = args
+        .first()
+        .ok_or("Usage: scs write VPATH [HOST_FILE | -]")?;
+    let data = match args.get(1).map(|s| s.as_str()) {
+        None | Some("-") => {
+            let mut buf = Vec::new();
+            io::stdin().read_to_end(&mut buf)?;
+            buf
+        }
+        Some(host_file) => fs::read(host_file)?,
+    };
+    let mut overlay = Overlay::open_existing(ws)?;
+    overlay.write_file(vpath, &data, scriptosyne::manifest::Placement::Manual)?;
+    println!("Staged {} ({} bytes)", vpath, data.len());
+    Ok(())
+}
+
+fn cmd_mkdir(ws: &Path, args: &[String]) -> Result {
+    let vpath = args.first().ok_or("Usage: scs mkdir VPATH")?;
+    let mut overlay = Overlay::open_existing(ws)?;
+    overlay.mkdir(vpath, scriptosyne::manifest::Placement::Manual)?;
+    println!("Created folder {vpath}");
+    Ok(())
+}
+
+fn cmd_mv(ws: &Path, args: &[String]) -> Result {
+    if args.len() != 2 {
+        return Err("Usage: scs mv FROM_VPATH TO_VPATH".into());
+    }
+    let mut overlay = Overlay::open_existing(ws)?;
+    overlay.rename(&args[0], &args[1])?;
+    println!("Moved {} -> {}", args[0], args[1]);
+    Ok(())
+}
+
+fn cmd_rm(ws: &Path, args: &[String]) -> Result {
+    let mut recursive = false;
+    let mut target = None;
+    for a in args {
+        if a == "-r" || a == "-rf" || a == "--recursive" {
+            recursive = true;
+        } else {
+            target = Some(a.as_str());
+        }
+    }
+    let vpath = target.ok_or("Usage: scs rm [-r] VPATH")?;
+    let mut overlay = Overlay::open_existing(ws)?;
+    overlay.delete(vpath, recursive)?;
+    println!("Removed {vpath}");
+    Ok(())
+}
+
+fn cmd_import(ws: &Path, args: &[String]) -> Result {
+    let mut mode = ImportMode::Auto;
+    let mut dest: Option<String> = None;
+    let mut host_path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" => {
+                i += 1;
+                let m = args.get(i).ok_or("--mode requires a value")?.as_str();
+                mode = match m {
+                    "auto" => ImportMode::Auto,
+                    "preserve" => ImportMode::Preserve,
+                    "manual" => ImportMode::Manual,
+                    other => return Err(format!("Unknown import mode: {other}").into()),
+                };
+            }
+            "--dest" => {
+                i += 1;
+                dest = Some(args.get(i).ok_or("--dest requires a folder")?.clone());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown option for import: {other}").into());
+            }
+            other => {
+                host_path = Some(other.to_string());
+            }
+        }
+        i += 1;
+    }
+    let src = host_path.ok_or("Usage: scs import [--mode auto|preserve|manual] [--dest FOLDER] HOST_PATH")?;
+    let mut overlay = Overlay::open_existing(ws)?;
+    let report = overlay.import_path(Path::new(&src), mode, dest.as_deref())?;
+    println!(
+        "Imported {} file(s) (mode={}, conflicts renamed={}):",
+        report.imported_files.len(),
+        mode.as_str(),
+        report.conflicts_renamed
+    );
+    for (_, vpath) in &report.imported_files {
+        println!("  + {vpath}");
+    }
+    Ok(())
+}
+
+fn cmd_capacity(ws: &Path, args: &[String]) -> Result {
+    let as_json = args.iter().any(|a| a == "--json");
+    let overlay = Overlay::open_existing(ws)?;
+    let report = CapacityReport::compute(&overlay, None);
+    if as_json {
+        print!("{}", report.to_json().to_pretty_string());
+    } else {
+        print!("{}", report.format_human());
+    }
+    Ok(())
+}
+
+fn make_backend(
+    backend_kind: &str,
+    device: Option<&str>,
+    capacity: u64,
+) -> Result<Box<dyn RecordingBackend>> {
+    match backend_kind {
+        "macos" => Ok(Box::new(MacOsDrutilBackend::new(
+            device.map(|s| s.to_string()),
+            capacity,
+        ))),
+        "linux" => Ok(Box::new(LinuxOpticalBackend::new(
+            device.unwrap_or("/dev/sr0").to_string(),
+            capacity,
+        ))),
+        "sim" => {
+            let p = device.ok_or("--backend sim requires --device PATH_TO_SIM_MEDIA_FILE")?;
+            Ok(Box::new(SimulatedOpticalBackend::new(
+                PathBuf::from(p),
+                capacity,
+            )))
+        }
+        other => Err(format!("Unknown backend '{other}' (expected macos|linux|sim)").into()),
+    }
+}
+
+fn default_backend_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+fn cmd_commit(ws: &Path, args: &[String]) -> Result {
+    let mut backend_kind = default_backend_name().to_string();
+    let mut device: Option<String> = None;
+    let mut archive_dir: Option<PathBuf> = None;
+    let mut confirm_record = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--backend" => {
+                i += 1;
+                backend_kind = args.get(i).ok_or("--backend requires a value")?.clone();
+            }
+            "--device" => {
+                i += 1;
+                device = Some(args.get(i).ok_or("--device requires a value")?.clone());
+            }
+            "--archive-dir" => {
+                i += 1;
+                archive_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--archive-dir requires a path")?,
+                ));
+            }
+            "--confirm-record" => {
+                confirm_record = true;
+            }
+            other => return Err(format!("Unknown option for commit: {other}").into()),
+        }
+        i += 1;
+    }
+
+    let mut overlay = Overlay::open_existing(ws)?;
+    let store_dir = archive_dir.unwrap_or_else(|| overlay.root.join("committed"));
+    let mut backend = make_backend(
+        &backend_kind,
+        device.as_deref(),
+        overlay.state.media.capacity_bytes,
+    )?;
+
+    if !confirm_record {
+        // Show capacity summary and ask interactively if stdin is a terminal, otherwise require flag
+        let cap = CapacityReport::compute(&overlay, None);
+        print!("{}", cap.format_human());
+        print!(
+            "\nType 'RECORD {}' to confirm erasing/rewriting optical media: ",
+            overlay.state.disc_id
+        );
+        io::stdout().flush()?;
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        if line.trim() == format!("RECORD {}", overlay.state.disc_id) {
+            confirm_record = true;
+        }
+    }
+
+    let opts = CommitOptions {
+        confirm_record,
+        fail_at_phase: None,
+        archive_store_dir: store_dir,
+    };
+    let outcome = execute_safe_commit(&mut overlay, backend.as_mut(), &opts)?;
+    println!("Commit verified and completed!");
+    println!("  Generation:       {}", outcome.generation);
+    println!("  Archive:          {}", outcome.committed_archive_path.display());
+    println!("  Archive size:     {} bytes", outcome.archive_size_bytes);
+    println!(
+        "  Disc image:       {} ({} bytes)",
+        outcome.disc_image.format_used, outcome.disc_image.image_size_bytes
+    );
+    println!(
+        "  Objects:          {} reused, {} newly encoded",
+        outcome.reused_objects, outcome.newly_encoded_objects
+    );
+    if let Some(rec) = outcome.recovery_image_path {
+        println!("  Recovery image:   {}", rec.display());
+    }
+    Ok(())
+}
+
+fn cmd_recover(ws: &Path) -> Result {
+    let mut overlay = Overlay::open_existing(ws)?;
+    let status = recover_interrupted_commit(&mut overlay)?;
+    println!("{}", status.action_taken);
+    if status.recovery_image_verified {
+        println!("Local recovery image SHA-256 verified intact.");
+    }
+    Ok(())
+}
+
+fn cmd_eject(ws: &Path, args: &[String]) -> Result {
+    let mut backend_kind = default_backend_name().to_string();
+    let mut device: Option<String> = None;
+    let mut force = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--backend" => {
+                i += 1;
+                backend_kind = args.get(i).ok_or("--backend requires a value")?.clone();
+            }
+            "--device" => {
+                i += 1;
+                device = Some(args.get(i).ok_or("--device requires a value")?.clone());
+            }
+            "--force" => force = true,
+            other => return Err(format!("Unknown option for eject: {other}").into()),
+        }
+        i += 1;
+    }
+    let overlay = Overlay::open_existing(ws)?;
+    let mut backend = make_backend(
+        &backend_kind,
+        device.as_deref(),
+        overlay.state.media.capacity_bytes,
+    )?;
+    safe_eject(&overlay, backend.as_mut(), force)?;
+    println!("Media ejected safely.");
+    Ok(())
+}
+
+fn cmd_mount(ws: &Path, args: &[String]) -> Result {
+    let mountpoint = args.first().ok_or("Usage: scs mount MOUNTPOINT")?;
+    let overlay = Overlay::open_existing(ws)?;
+    let scs_bin = env::current_exe()?;
+    let helper = scs_bin
+        .parent()
+        .map(|p| p.join("scs-mount-fuse"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("scs-mount-fuse"));
+
+    let mut cmd = Command::new(&helper);
+    cmd.env("SCS_BIN", &scs_bin)
+        .env("SCS_WORKSPACE", &overlay.root)
+        .arg(mountpoint)
+        .arg("-f");
+    if cfg!(target_os = "macos") {
+        cmd.arg("-o")
+            .arg(format!("volname={},local", overlay.state.volume_label));
+    }
+    println!(
+        "Mounting Scriptosyne volume '{}' ({}) at {} via {}...",
+        overlay.state.volume_label,
+        overlay.state.disc_id,
+        mountpoint,
+        helper.display()
+    );
+    let status = cmd.status().map_err(|e| {
+        format!(
+            "Failed to launch {} ({e}). Install macFUSE/libfuse and run scripts/install-macos.sh (or use `scs` CLI commands directly).",
+            helper.display()
+        )
+    })?;
+    if !status.success() {
+        return Err(format!("scs-mount-fuse exited with {status}").into());
+    }
+    Ok(())
+}

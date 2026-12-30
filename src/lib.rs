@@ -1,3 +1,13 @@
+pub mod capacity;
+pub mod classify;
+pub mod fuse_worker;
+pub mod json;
+pub mod jxl;
+pub mod manifest;
+pub mod optical;
+pub mod overlay;
+pub mod sha256;
+
 use std::{fs, io, os::unix::fs::DirBuilderExt, path::Path, process::Command};
 
 pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
