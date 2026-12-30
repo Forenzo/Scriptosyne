@@ -5,7 +5,7 @@ use crate::{
     classify::{is_incompressible, is_jpeg_signature, read_sample},
     json::JsonValue,
     manifest::{EntryKind, StorageMethod},
-    overlay::{Overlay, StagedPayload},
+    overlay::Overlay,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,6 +39,25 @@ pub struct EstimatedPendingCapacity {
     pub fits_on_media: bool,
 }
 
+/// Observed physical & mounted filesystem metrics from the OS (e.g. macOS `diskutil info`).
+/// Distinguishes total physical rewritable media capacity from a finalized UDF filesystem's
+/// reported size and 0 free bytes so finalized DVD-RW discs are never misreported as exhausted.
+#[derive(Debug, Clone, Default)]
+pub struct PhysicalMediaObservation {
+    /// Total physical media capacity if reliably known (e.g. 1,466,761,216 B for CMCW02 8 cm DVD-RW v2).
+    /// None when capacity cannot be established reliably (reported as "unknown").
+    pub total_physical_media_bytes: Option<u64>,
+    /// Recorded session size reported by the drive/OS (e.g. 4,653,056 B after Gen 2 burn).
+    pub recorded_session_bytes: Option<u64>,
+    /// Mounted UDF/ISO filesystem capacity (e.g. 3,549,184 B).
+    pub mounted_filesystem_capacity_bytes: Option<u64>,
+    /// Mounted UDF/ISO filesystem free bytes (0 B on finalized read-only UDF).
+    pub mounted_filesystem_free_bytes: Option<u64>,
+    /// Immediately writable bytes under the current recording mode
+    /// (0 B on finalized sequential DVD-RW until full rewrite; free extents on Restricted Overwrite).
+    pub immediately_writable_current_mode_bytes: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CapacityReport {
     pub disc_id: String,
@@ -47,6 +66,7 @@ pub struct CapacityReport {
     pub generation: u64,
     pub measured: MeasuredCapacity,
     pub estimated: EstimatedPendingCapacity,
+    pub optical: PhysicalMediaObservation,
 }
 
 impl CapacityReport {
@@ -173,7 +193,13 @@ impl CapacityReport {
             fits_on_media: est_remaining >= 0,
         };
 
-        let _ = StagedPayload::None; // keep import clean if unused
+        let optical = PhysicalMediaObservation {
+            total_physical_media_bytes: Some(media_cap),
+            recorded_session_bytes: None,
+            mounted_filesystem_capacity_bytes: None,
+            mounted_filesystem_free_bytes: Some(0),
+            immediately_writable_current_mode_bytes: Some(0),
+        };
 
         Self {
             disc_id: overlay.state.disc_id.clone(),
@@ -182,7 +208,27 @@ impl CapacityReport {
             generation: overlay.state.base_generation,
             measured,
             estimated,
+            optical,
         }
+    }
+
+    pub fn with_optical_observation(mut self, obs: PhysicalMediaObservation) -> Self {
+        if let Some(phys) = obs.total_physical_media_bytes {
+            self.measured.physical_media_capacity_bytes = phys;
+            let used = if self.measured.actual_compressed_archive_bytes > 0 {
+                self.measured
+                    .actual_compressed_archive_bytes
+                    .saturating_add(self.measured.reader_and_disc_overhead_bytes)
+            } else {
+                0
+            };
+            self.measured.remaining_physical_bytes = phys.saturating_sub(used);
+            self.estimated.estimated_remaining_physical_bytes =
+                phys as i64 - self.estimated.estimated_commit_disc_image_bytes as i64;
+            self.estimated.fits_on_media = self.estimated.estimated_remaining_physical_bytes >= 0;
+        }
+        self.optical = obs;
+        self
     }
 
     pub fn format_human(&self) -> String {
@@ -358,6 +404,50 @@ impl CapacityReport {
             JsonValue::Bool(self.estimated.fits_on_media),
         );
         root.insert("estimated".into(), JsonValue::Object(e));
+
+        let mut opt = BTreeMap::new();
+        let put_opt = |m: &mut BTreeMap<String, JsonValue>, k: &str, v: Option<u64>| {
+            m.insert(
+                k.into(),
+                match v {
+                    Some(n) => JsonValue::Uint(n),
+                    None => JsonValue::Null,
+                },
+            );
+        };
+        put_opt(
+            &mut opt,
+            "total_physical_media_bytes",
+            self.optical.total_physical_media_bytes,
+        );
+        put_opt(
+            &mut opt,
+            "recorded_session_bytes",
+            self.optical.recorded_session_bytes,
+        );
+        put_opt(
+            &mut opt,
+            "mounted_filesystem_capacity_bytes",
+            self.optical.mounted_filesystem_capacity_bytes,
+        );
+        put_opt(
+            &mut opt,
+            "mounted_filesystem_free_bytes",
+            self.optical.mounted_filesystem_free_bytes,
+        );
+        put_opt(
+            &mut opt,
+            "immediately_writable_current_mode_bytes",
+            self.optical.immediately_writable_current_mode_bytes,
+        );
+        opt.insert(
+            "remaining_usable_after_full_rewrite_bytes".into(),
+            match self.optical.total_physical_media_bytes {
+                Some(_) => JsonValue::Int(self.estimated.estimated_remaining_physical_bytes),
+                None => JsonValue::Null,
+            },
+        );
+        root.insert("optical".into(), JsonValue::Object(opt));
         JsonValue::Object(root)
     }
 }

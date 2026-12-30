@@ -23,6 +23,7 @@ const EIO: i64 = 5;
 const EEXIST: i64 = 17;
 const EISDIR: i64 = 21;
 const EINVAL: i64 = 22;
+const EROFS: i64 = 30;
 const ENOTEMPTY: i64 = 39;
 
 pub fn handle_fuse_request(overlay: &mut Overlay, line: &str) -> JsonValue {
@@ -234,6 +235,122 @@ pub fn run_stdio_worker(overlay: &mut Overlay) -> Result<()> {
             continue;
         }
         let resp = handle_fuse_request(overlay, &line);
+        writeln!(out, "{}", resp.to_compact_string())?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+/// Handle a FUSE JSON-RPC request directly against a read-only physical or standalone
+/// `.scs` archive (no full extraction, bounded LRU cache, returns EROFS on mutations).
+pub fn handle_readonly_fuse_request(
+    session: &crate::archive_reader::ReadOnlyArchiveSession,
+    line: &str,
+) -> JsonValue {
+    let req = match parse_json(line) {
+        Ok(v) => v,
+        Err(_) => return err_resp(EINVAL, "invalid json"),
+    };
+    let Some(op) = req.get("op").and_then(|v| v.as_str()) else {
+        return err_resp(EINVAL, "missing op");
+    };
+
+    match op {
+        "getattr" => {
+            let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            match session.stat(path) {
+                Ok(Some(e)) => {
+                    let mut m = ok_map();
+                    m.insert("kind".into(), JsonValue::Str(e.kind.as_str().into()));
+                    m.insert("size".into(), JsonValue::Uint(e.size));
+                    m.insert("mtime".into(), JsonValue::Uint(e.mtime));
+                    JsonValue::Object(m)
+                }
+                Ok(None) => err_resp(ENOENT, "not found"),
+                Err(e) => err_resp(EIO, &e.to_string()),
+            }
+        }
+        "readdir" => {
+            let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            match session.list_dir(path) {
+                Ok(children) => {
+                    let names = children
+                        .into_iter()
+                        .filter_map(|e| {
+                            e.path
+                                .rsplit('/')
+                                .next()
+                                .map(|n| JsonValue::Str(n.to_string()))
+                        })
+                        .collect();
+                    let mut m = ok_map();
+                    m.insert("entries".into(), JsonValue::Array(names));
+                    JsonValue::Object(m)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("not found") {
+                        err_resp(ENOENT, &msg)
+                    } else {
+                        err_resp(EIO, &msg)
+                    }
+                }
+            }
+        }
+        "read" => {
+            let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let offset = req.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+            let size = req.get("size").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            match session.read_range(path, offset, size) {
+                Ok(bytes) => {
+                    let mut m = ok_map();
+                    m.insert("data_hex".into(), JsonValue::Str(to_hex(&bytes)));
+                    m.insert("len".into(), JsonValue::Uint(bytes.len() as u64));
+                    JsonValue::Object(m)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("not found") {
+                        err_resp(ENOENT, &msg)
+                    } else if msg.contains("directory") {
+                        err_resp(EISDIR, &msg)
+                    } else {
+                        err_resp(EIO, &msg)
+                    }
+                }
+            }
+        }
+        "statfs" => {
+            let total_blocks = session.manifest.media.capacity_bytes / DVD_SECTOR_BYTES;
+            let mut m = ok_map();
+            m.insert("bsize".into(), JsonValue::Uint(DVD_SECTOR_BYTES));
+            m.insert("blocks".into(), JsonValue::Uint(total_blocks));
+            m.insert("bfree".into(), JsonValue::Uint(0));
+            m.insert("bavail".into(), JsonValue::Uint(0));
+            JsonValue::Object(m)
+        }
+        "create" | "write" | "truncate" | "mkdir" | "unlink" | "rmdir" | "rename" => {
+            err_resp(EROFS, "read-only Scriptosyne archive mount")
+        }
+        _ => err_resp(EINVAL, "unsupported op"),
+    }
+}
+
+pub fn run_readonly_stdio_worker(
+    archive_path: &std::path::Path,
+    cache_limit_bytes: u64,
+) -> Result<()> {
+    let session =
+        crate::archive_reader::ReadOnlyArchiveSession::open(archive_path, cache_limit_bytes)?;
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let resp = handle_readonly_fuse_request(&session, &line);
         writeln!(out, "{}", resp.to_compact_string())?;
         out.flush()?;
     }

@@ -5,11 +5,13 @@
 //! optical disc commits, interrupted-operation recovery, and safe ejection.
 
 use scriptosyne::{
+    archive_reader::DEFAULT_CACHE_LIMIT_BYTES,
     capacity::{fmt_bytes, CapacityReport},
     classify::ImportMode,
+    discovery::{discover_default_media, inspect_open_target},
     engine_rpc::run_gui_engine_stdio,
-    fuse_worker::run_stdio_worker,
-    manifest::{EntryKind, MediaProfile},
+    fuse_worker::{run_readonly_stdio_worker, run_stdio_worker},
+    manifest::{try_read_manifest, EntryKind, MediaProfile},
     optical::{
         block_device::SimulatedOpticalBlockDevice,
         execute_safe_commit,
@@ -105,6 +107,9 @@ fn main() -> Result {
     match cmd {
         "init" => cmd_init(&ws_dir, rest),
         "attach" => cmd_attach(&ws_dir, rest),
+        "discover" => cmd_discover(),
+        "open" => cmd_open(rest),
+        "discard" => cmd_discard(&ws_dir),
         "status" => cmd_status(&ws_dir),
         "ls" => cmd_ls(&ws_dir, rest),
         "stat" => cmd_stat(&ws_dir, rest),
@@ -122,10 +127,12 @@ fn main() -> Result {
         "recover" => cmd_recover(&ws_dir),
         "eject" => cmd_eject(&ws_dir, rest),
         "mount" => cmd_mount(&ws_dir, rest),
+        "mount-ro" => cmd_mount_ro(rest),
         "fuse-worker" => {
             let mut overlay = Overlay::open_existing(&ws_dir)?;
             run_stdio_worker(&mut overlay)
         }
+        "fuse-worker-ro" => cmd_fuse_worker_ro(rest),
         "gui-engine" => run_gui_engine_stdio(ws_dir),
         other => Err(format!("Unknown command '{other}'. Run `scs --help`.").into()),
     }
@@ -741,5 +748,126 @@ fn cmd_rings(args: &[String]) -> Result {
     );
     println!("  Compaction advice:       {}", frag.compaction_advice.reason);
     Ok(())
+}
+
+fn cmd_discover() -> Result {
+    let items = discover_default_media();
+    if items.is_empty() {
+        println!("No Scriptosyne optical discs, mounted images, or workspaces detected.");
+        return Ok(());
+    }
+    println!("Detected Scriptosyne Media ({}):", items.len());
+    for item in items {
+        println!(
+            "  [{}] {} (disc_id={}, gen={}, logical={}, archive={})",
+            item.source_kind.as_str(),
+            item.volume_label,
+            item.disc_id,
+            item.generation,
+            fmt_bytes(item.logical_bytes),
+            fmt_bytes(item.archive_bytes)
+        );
+        if let Some(p) = item.archive_path {
+            println!("      archive: {}", p.display());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_open(args: &[String]) -> Result {
+    let target = args.first().ok_or("Usage: scs open ARCHIVE_OR_DISC_OR_WORKSPACE")?;
+    let item = inspect_open_target(Path::new(target))?;
+    println!("Opened Scriptosyne target (read-only inspection, source unmodified):");
+    println!("  Kind:        {}", item.source_kind.as_str());
+    println!("  Label:       {}", item.volume_label);
+    println!("  Disc ID:     {}", item.disc_id);
+    println!("  Format:      v{}", item.format_version);
+    println!("  Generation:  {}", item.generation);
+    println!("  Logical:     {}", fmt_bytes(item.logical_bytes));
+    println!("  Archive:     {}", fmt_bytes(item.archive_bytes));
+    Ok(())
+}
+
+fn cmd_discard(ws: &Path) -> Result {
+    let mut overlay = Overlay::open_existing(ws)?;
+    let n = overlay.discard_pending()?;
+    println!("Discarded {n} pending staged change(s); committed archive untouched.");
+    Ok(())
+}
+
+fn cmd_mount_ro(args: &[String]) -> Result {
+    if args.len() < 2 {
+        return Err("Usage: scs mount-ro ARCHIVE.scs MOUNTPOINT [--cache-mb N]".into());
+    }
+    let archive = fs::canonicalize(&args[0])?;
+    let mountpoint = &args[1];
+    let mut cache_mb: u64 = DEFAULT_CACHE_LIMIT_BYTES / (1024 * 1024);
+    let mut i = 2;
+    while i < args.len() {
+        if args[i] == "--cache-mb" {
+            i += 1;
+            cache_mb = args
+                .get(i)
+                .ok_or("--cache-mb requires a number")?
+                .parse()?;
+        }
+        i += 1;
+    }
+
+    let manifest = try_read_manifest(&archive)?
+        .ok_or("Archive is not a valid Scriptosyne v2 archive")?;
+    let scs_bin = env::current_exe()?;
+    let helper = scs_bin
+        .parent()
+        .map(|p| p.join("scs-mount-fuse"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("scs-mount-fuse"));
+
+    let mut cmd = Command::new(&helper);
+    cmd.env("SCS_BIN", &scs_bin)
+        .env("SCS_READONLY_ARCHIVE", &archive)
+        .env("SCS_CACHE_MB", cache_mb.to_string())
+        .arg(mountpoint)
+        .arg("-f");
+    if cfg!(target_os = "macos") {
+        cmd.arg("-o")
+            .arg(format!("volname={},rdonly,local", manifest.volume_label));
+    } else {
+        cmd.arg("-o").arg("ro");
+    }
+    println!(
+        "Mounting read-only Scriptosyne archive '{}' ({}) directly at {} (cache={} MiB)...",
+        manifest.volume_label, manifest.disc_id, mountpoint, cache_mb
+    );
+    let status = cmd.status().map_err(|e| {
+        format!(
+            "Failed to launch {} ({e}). Install macFUSE/libfuse and run scripts/install-macos.sh.",
+            helper.display()
+        )
+    })?;
+    if !status.success() {
+        return Err(format!("scs-mount-fuse exited with {status}").into());
+    }
+    Ok(())
+}
+
+fn cmd_fuse_worker_ro(args: &[String]) -> Result {
+    let archive = args
+        .first()
+        .ok_or("Usage: scs fuse-worker-ro ARCHIVE.scs [--cache-mb N]")?;
+    let mut cache_bytes = DEFAULT_CACHE_LIMIT_BYTES;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--cache-mb" {
+            i += 1;
+            let mb: u64 = args
+                .get(i)
+                .ok_or("--cache-mb requires a number")?
+                .parse()?;
+            cache_bytes = mb.max(1) * 1024 * 1024;
+        }
+        i += 1;
+    }
+    run_readonly_stdio_worker(Path::new(archive), cache_bytes)
 }
 

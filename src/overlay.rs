@@ -1251,6 +1251,17 @@ impl Overlay {
         Ok(())
     }
 
+    /// Discard all uncommitted staged changes without altering the committed base archive.
+    pub fn discard_pending(&mut self) -> Result<usize> {
+        let discarded = self.pending_summary().total_changes();
+        self.delta = OverlayDelta::default();
+        self.state.updated_at = now_unix();
+        self.persist_delta_and_state()?;
+        self.append_journal("discard_pending", &format!("discarded={discarded}"))?;
+        self.gc_blobs();
+        Ok(discarded)
+    }
+
     fn gc_blobs(&self) {
         let mut live: BTreeSet<String> = BTreeSet::new();
         for entry in self.delta.staged.values() {

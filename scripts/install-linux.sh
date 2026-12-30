@@ -19,7 +19,7 @@ cargo build --release --locked --offline
 if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists fuse; then
   echo "==> Building scs-mount-fuse against libfuse2..."
   # shellcheck disable=SC2046
-  cc -O2 -Wall -Wextra -DFUSE_USE_VERSION=26 \
+  cc -O2 -Wall -Wextra -DFUSE_USE_VERSION=26 -D_FILE_OFFSET_BITS=64 \
     $(pkg-config fuse --cflags) fuse/scs_fuse.c $(pkg-config fuse --libs) \
     -lpthread -o target/release/scs-mount-fuse
   echo "Built target/release/scs-mount-fuse"

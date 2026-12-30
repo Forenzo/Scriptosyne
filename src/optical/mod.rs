@@ -782,24 +782,12 @@ impl RecordingBackend for MacOsDrutilBackend {
         if !self.locked {
             return Err("Media must be locked before recording".into());
         }
-        // Quick-erase DVD-RW if needed, then burn with verification enabled via drutil
-        let mut cmd = Command::new("drutil");
-        cmd.arg("burn");
-        for a in self.drive_args() {
-            cmd.arg(a);
-        }
-        cmd.args(["-erase", "-verify", "-noverify"]) // Note: we run explicit SHA-256 readback below
-            .args(["-noeject"]);
-        // Replace conflicting -verify/-noverify: use drutil's built-in verify + our own readback
-        let mut burn_cmd = Command::new("drutil");
-        burn_cmd.arg("burn");
-        for a in self.drive_args() {
-            burn_cmd.arg(a);
-        }
+        // Hardware-verified on Apple Silicon M2, macOS 27, LG GP57EB40 (firmware RF01),
+        // 8 cm DVD-RW v2 (CMCW02): hdiutil burn -speed 2 -verifyburn -noeject.
+        let mut burn_cmd = Command::new("hdiutil");
         burn_cmd
-            .args(["-erase", "-verify", "-noeject"])
+            .args(["burn", "-speed", "2", "-verifyburn", "-noeject"])
             .arg(disc_image);
-        let _ = cmd;
         run(&mut burn_cmd)
     }
 

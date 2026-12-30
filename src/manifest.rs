@@ -33,8 +33,10 @@ fn unique_tmp_tag() -> String {
 pub const MANIFEST_REL_PATH: &str = ".scriptosyne/manifest.json";
 pub const FORMAT_VERSION: u64 = 2;
 
-/// 8 cm 1.46 GB DVD-RW physical capacity: 714,544 sectors * 2,048 bytes = 1,463,386,112 bytes.
-pub const DVD_RW_8CM_CAPACITY_BYTES: u64 = 1_463_386_112;
+/// 8 cm DVD-RW v2 (media ID CMCW02) measured physical capacity:
+/// 716,192 sectors * 2,048 bytes = 1,466,761,216 bytes.
+pub const DVD_RW_8CM_CAPACITY_BYTES: u64 = 1_466_761_216;
+pub const DVD_RW_8CM_SECTORS: u64 = 716_192;
 pub const DVD_SECTOR_BYTES: u64 = 2048;
 pub const DVD_ECC_BLOCK_BYTES: u64 = 32_768; // 16 sectors
 
