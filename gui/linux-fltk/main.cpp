@@ -12,10 +12,10 @@
 #include <FL/Fl_Check_Button.H>
 #include <FL/Fl_Input.H>
 #include <FL/Fl_Native_File_Chooser.H>
+#include <FL/Fl_PNG_Image.H>
 #include <FL/Fl_Progress.H>
 #include <FL/Fl_Window.H>
 #include <FL/fl_ask.H>
-#include <FL/fl_draw.H>
 
 #include <cstdio>
 #include <cstdlib>
@@ -134,38 +134,32 @@ static std::string engine_call(const std::string &cmd, const std::string &params
     return last_resp.empty() ? "{\"ok\":false}" : last_resp;
 }
 
-// Official Scriptosyne vector symbol widget (mirrors assets/logo.svg)
-class SymbolWidget : public Fl_Widget {
+// Official Scriptosyne emblem loader ("As It Was Written") — zero redesign or extra runtime deps.
+static Fl_PNG_Image *load_emblem_png() {
+    const char *candidates[] = {
+        "../share/icons/hicolor/256x256/apps/scriptosyne.png",
+        "/usr/local/share/icons/hicolor/256x256/apps/scriptosyne.png",
+        "/usr/share/icons/hicolor/256x256/apps/scriptosyne.png",
+        "assets/brand/scriptosyne-emblem-256.png",
+    };
+    for (const char *p : candidates) {
+        if (access(p, R_OK) == 0) {
+            auto *img = new Fl_PNG_Image(p);
+            if (!img->fail()) return img;
+            delete img;
+        }
+    }
+    return nullptr;
+}
+
+class SymbolWidget : public Fl_Box {
+    Fl_Image *scaled_ = nullptr;
 public:
-    SymbolWidget(int X, int Y, int W, int H) : Fl_Widget(X, Y, W, H) {}
-    void draw() override {
-        fl_push_clip(x(), y(), w(), h());
-        fl_color(FL_DARK3);
-        fl_line_style(FL_SOLID | FL_CAP_ROUND, 2);
-        double sx = (double)w() / 100.0;
-        double sy = (double)h() / 100.0;
-        auto px = [&](double v) { return x() + (int)(v * sx); };
-        auto py = [&](double v) { return y() + (int)(v * sy); };
-        // Outer optical disc & inner hub
-        fl_arc(px(7), py(7), (int)(86 * sx), (int)(86 * sy), 0, 360);
-        fl_arc(px(41), py(41), (int)(18 * sx), (int)(18 * sy), 0, 360);
-        // Stylized S curve
-        fl_line_style(FL_SOLID | FL_CAP_ROUND, 3);
-        fl_begin_line();
-        fl_vertex(px(66), py(20));
-        fl_vertex(px(45), py(20));
-        fl_curve(px(45), py(20), px(29), py(20), px(29), py(34), px(43), py(47));
-        fl_end_line();
-        fl_begin_line();
-        fl_curve(px(57), py(53), px(71), py(56), px(71), py(80), px(55), py(80));
-        fl_vertex(px(34), py(80));
-        fl_end_line();
-        // Optical glints
-        fl_line_style(FL_SOLID | FL_CAP_ROUND, 2);
-        fl_line(px(76), py(25), px(84), py(33));
-        fl_line(px(16), py(67), px(24), py(75));
-        fl_line_style(0);
-        fl_pop_clip();
+    SymbolWidget(int X, int Y, int W, int H, Fl_PNG_Image *src) : Fl_Box(X, Y, W, H) {
+        if (src) {
+            scaled_ = src->copy(W, H);
+            image(scaled_);
+        }
     }
 };
 
@@ -381,9 +375,11 @@ int main(int argc, char **argv) {
     g_workspace = env_ws ? env_ws : (std::string(home ? home : ".") + "/.local/share/scriptosyne/volumes/default");
 
     Fl::scheme("gtk+");
-    g_ui.win = new Fl_Window(430, 445, "Scriptosyne");
+    g_ui.win = new Fl_Window(430, 445, "Scriptosyne — As It Was Written");
+    Fl_PNG_Image *emblem = load_emblem_png();
+    if (emblem) g_ui.win->icon(emblem);
 
-    new SymbolWidget(14, 12, 56, 42);
+    new SymbolWidget(14, 8, 52, 52, emblem);
     g_ui.lbl_title = new Fl_Box(80, 12, 336, 22, "Scriptosyne");
     g_ui.lbl_title->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
     g_ui.lbl_title->labelfont(FL_BOLD);

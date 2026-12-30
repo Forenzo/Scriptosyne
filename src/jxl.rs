@@ -2,16 +2,25 @@
 //!
 //! Uses `cjxl --lossless_jpeg=1` and `djxl` when available on PATH.
 //! Every transcoded blob is immediately decoded back to JPEG and its SHA-256
-//! is compared against the original JPEG's SHA-256. If tools are missing,
-//! decoding fails, the SHA-256 differs, or the JXL output is not smaller,
-//! Scriptosyne falls back safely to direct bit-identical storage.
+//! is compared against the original JPEG's SHA-256.
+//!
+//! Centralized JPEG reconstruction (`decode_jxl_verified`):
+//! - Callers may pass ANY arbitrary destination path (including extensionless paths).
+//! - Internally decodes to a private `.jpg`-suffixed temporary file so `djxl`
+//!   always selects lossless JPEG bitstream reconstruction.
+//! - Captures `djxl` stderr for clear diagnostics on failure.
+//! - Verifies exact SHA-256, syncs to disk, and atomically publishes to `dest_jpeg`.
+//! - Cleans up temporary files on any failure or interruption.
 
 use crate::sha256::hash_file;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+static JXL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub enum JxlTranscodeOutcome {
@@ -55,22 +64,29 @@ pub fn transcode_jpeg_verified(
         Err(e) => return JxlTranscodeOutcome::Skipped(format!("stat failed: {e}")),
     };
 
-    let tmp_jxl = scratch_dir.join(format!("{expected_jpeg_sha256}.tmp.jxl"));
-    let tmp_reconstructed = scratch_dir.join(format!("{expected_jpeg_sha256}.verify.jpg"));
+    let seq = JXL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_jxl = scratch_dir.join(format!("{expected_jpeg_sha256}.{seq}.tmp.jxl"));
+    let tmp_reconstructed = scratch_dir.join(format!("{expected_jpeg_sha256}.{seq}.verify.jpg"));
 
-    let encode_ok = Command::new("cjxl")
+    let encode_out = Command::new("cjxl")
         .args(["--lossless_jpeg=1", "-e", "7", "--quiet"])
         .arg(src_jpeg)
         .arg(&tmp_jxl)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+        .output();
 
-    if !encode_ok || !tmp_jxl.is_file() {
-        let _ = fs::remove_file(&tmp_jxl);
-        return JxlTranscodeOutcome::Skipped("cjxl lossless JPEG transcoding failed".into());
+    match encode_out {
+        Ok(o) if o.status.success() && tmp_jxl.is_file() => {}
+        Ok(o) => {
+            let _ = fs::remove_file(&tmp_jxl);
+            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            return JxlTranscodeOutcome::Skipped(format!(
+                "cjxl lossless JPEG transcoding failed: {stderr}"
+            ));
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_jxl);
+            return JxlTranscodeOutcome::Skipped(format!("Cannot invoke cjxl: {e}"));
+        }
     }
 
     let encoded_size = match fs::metadata(&tmp_jxl) {
@@ -86,31 +102,13 @@ pub fn transcode_jpeg_verified(
         return JxlTranscodeOutcome::Skipped("jxl output not smaller than original JPEG".into());
     }
 
-    // Mandatory bit-perfect round-trip verification via djxl + SHA-256
-    let decode_ok = Command::new("djxl")
-        .arg(&tmp_jxl)
-        .arg(&tmp_reconstructed)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-
-    if !decode_ok || !tmp_reconstructed.is_file() {
+    // Mandatory bit-perfect round-trip verification via centralized decoder
+    if let Err(e) = decode_jxl_verified(&tmp_jxl, &tmp_reconstructed, expected_jpeg_sha256) {
         let _ = fs::remove_file(&tmp_jxl);
         let _ = fs::remove_file(&tmp_reconstructed);
-        return JxlTranscodeOutcome::Skipped("djxl verification decode failed".into());
+        return JxlTranscodeOutcome::Skipped(format!("Round-trip verification rejected: {e}"));
     }
-
-    let verified_hash = hash_file(&tmp_reconstructed).ok();
     let _ = fs::remove_file(&tmp_reconstructed);
-
-    if verified_hash.as_deref() != Some(expected_jpeg_sha256) {
-        let _ = fs::remove_file(&tmp_jxl);
-        return JxlTranscodeOutcome::Skipped(
-            "SHA-256 mismatch on djxl reconstruction; rejected to preserve bit-perfection".into(),
-        );
-    }
 
     let encoded_sha256 = match hash_file(&tmp_jxl) {
         Ok(h) => h,
@@ -124,7 +122,6 @@ pub fn transcode_jpeg_verified(
         let _ = fs::create_dir_all(parent);
     }
     if let Err(e) = fs::rename(&tmp_jxl, dest_jxl) {
-        // Cross-device fallback
         if fs::copy(&tmp_jxl, dest_jxl).is_err() {
             let _ = fs::remove_file(&tmp_jxl);
             return JxlTranscodeOutcome::Skipped(format!("persist jxl failed: {e}"));
@@ -140,33 +137,99 @@ pub fn transcode_jpeg_verified(
     }
 }
 
-/// Reconstruct original JPEG from a `.jxl` object and verify exact SHA-256.
+/// Reconstruct original JPEG from a `.jxl` object to ANY destination path (including
+/// extensionless paths), verifying exact SHA-256 before atomic publication.
+///
+/// Uses `djxl` on PATH by default, or `decode_jxl_verified_with_binary` for testing.
 pub fn decode_jxl_verified(
     jxl_path: &Path,
     dest_jpeg: &Path,
     expected_jpeg_sha256: &str,
 ) -> crate::Result {
-    if let Some(parent) = dest_jpeg.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let status = Command::new("djxl")
+    decode_jxl_verified_with_binary("djxl", jxl_path, dest_jpeg, expected_jpeg_sha256)
+}
+
+/// Internal testable entrypoint allowing a custom decoder binary path for regression tests.
+pub fn decode_jxl_verified_with_binary(
+    djxl_bin: &str,
+    jxl_path: &Path,
+    dest_jpeg: &Path,
+    expected_jpeg_sha256: &str,
+) -> crate::Result {
+    let parent = dest_jpeg
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let seq = JXL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    // Always supply a `.jpg`-suffixed private temporary file to `djxl` so lossless JPEG
+    // reconstruction is selected regardless of whether `dest_jpeg` has an extension.
+    let tmp_jpg = parent.join(format!(
+        ".scs-djxl-{}-{seq}.jpg",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp_jpg);
+
+    let output = Command::new(djxl_bin)
         .arg(jxl_path)
-        .arg(dest_jpeg)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("Cannot start djxl to reconstruct JPEG: {e}"))?;
-    if !status.success() {
-        let _ = fs::remove_file(dest_jpeg);
-        return Err(format!("djxl failed with {status}").into());
+        .arg(&tmp_jpg)
+        .output()
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp_jpg);
+            format!("Cannot start {djxl_bin} to reconstruct JPEG: {e}")
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let _ = fs::remove_file(&tmp_jpg);
+        return Err(format!(
+            "{djxl_bin} failed ({}): {}",
+            output.status,
+            if stderr.is_empty() {
+                "no stderr output"
+            } else {
+                &stderr
+            }
+        )
+        .into());
     }
-    let actual = hash_file(dest_jpeg)?;
+
+    if !tmp_jpg.is_file() {
+        return Err(format!("{djxl_bin} exited successfully but produced no output file").into());
+    }
+
+    let actual = match hash_file(&tmp_jpg) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_jpg);
+            return Err(format!("Failed hashing reconstructed JPEG: {e}").into());
+        }
+    };
+
     if actual != expected_jpeg_sha256 {
-        let _ = fs::remove_file(dest_jpeg);
+        let _ = fs::remove_file(&tmp_jpg);
         return Err(format!(
             "Reconstructed JPEG SHA-256 mismatch: expected {expected_jpeg_sha256}, got {actual}"
         )
         .into());
     }
+
+    if let Ok(f) = fs::File::open(&tmp_jpg) {
+        let _ = f.sync_all();
+    }
+
+    // Publish atomically to caller's arbitrary destination path (extensionless or otherwise)
+    if let Err(rename_err) = fs::rename(&tmp_jpg, dest_jpeg) {
+        if let Err(copy_err) = fs::copy(&tmp_jpg, dest_jpeg) {
+            let _ = fs::remove_file(&tmp_jpg);
+            return Err(format!(
+                "Failed publishing reconstructed JPEG ({rename_err}; copy: {copy_err})"
+            )
+            .into());
+        }
+        let _ = fs::remove_file(&tmp_jpg);
+    }
+
     Ok(())
 }

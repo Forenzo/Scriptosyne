@@ -193,45 +193,13 @@ static void refresh_ui(void) {
     EnableWindow(g_btn_commit, g_pending_count > 0 && !g_recording);
 }
 
+static HICON g_icon_large = NULL;
+static HICON g_icon_small = NULL;
+
 static void draw_symbol(HDC hdc, int ox, int oy, int w, int h) {
-    HPEN thin = CreatePen(PS_SOLID, 2, RGB(128, 128, 128));
-    HPEN thick = CreatePen(PS_SOLID, 4, RGB(128, 128, 128));
-    HBRUSH hollow = (HBRUSH)GetStockObject(HOLLOW_BRUSH);
-    HGDIOBJ old_pen = SelectObject(hdc, thin);
-    HGDIOBJ old_br = SelectObject(hdc, hollow);
-
-    // Outer optical disc & center hub
-    Ellipse(hdc, ox + (w * 7) / 100, oy + (h * 7) / 100, ox + (w * 93) / 100, oy + (h * 93) / 100);
-    Ellipse(hdc, ox + (w * 41) / 100, oy + (h * 41) / 100, ox + (w * 59) / 100, oy + (h * 59) / 100);
-
-    // Stylized S curve
-    SelectObject(hdc, thick);
-    POINT upper[4] = {
-        { ox + (w * 66) / 100, oy + (h * 20) / 100 },
-        { ox + (w * 29) / 100, oy + (h * 20) / 100 },
-        { ox + (w * 29) / 100, oy + (h * 44) / 100 },
-        { ox + (w * 43) / 100, oy + (h * 47) / 100 }
-    };
-    POINT lower[4] = {
-        { ox + (w * 57) / 100, oy + (h * 53) / 100 },
-        { ox + (w * 71) / 100, oy + (h * 56) / 100 },
-        { ox + (w * 71) / 100, oy + (h * 80) / 100 },
-        { ox + (w * 34) / 100, oy + (h * 80) / 100 }
-    };
-    PolyBezier(hdc, upper, 4);
-    PolyBezier(hdc, lower, 4);
-
-    // Optical glints
-    SelectObject(hdc, thin);
-    MoveToEx(hdc, ox + (w * 76) / 100, oy + (h * 25) / 100, NULL);
-    LineTo(hdc, ox + (w * 84) / 100, oy + (h * 33) / 100);
-    MoveToEx(hdc, ox + (w * 16) / 100, oy + (h * 67) / 100, NULL);
-    LineTo(hdc, ox + (w * 24) / 100, oy + (h * 75) / 100);
-
-    SelectObject(hdc, old_pen);
-    SelectObject(hdc, old_br);
-    DeleteObject(thin);
-    DeleteObject(thick);
+    if (g_icon_large) {
+        DrawIconEx(hdc, ox, oy, g_icon_large, w, h, 0, NULL, DI_NORMAL);
+    }
 }
 
 static void import_single_path(const char *path) {
@@ -261,7 +229,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
-            draw_symbol(hdc, 14, 12, 56, 42);
+            draw_symbol(hdc, 14, 8, 54, 54);
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -366,19 +334,25 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
     const char *appdata = getenv("LOCALAPPDATA");
     snprintf(g_workspace, sizeof(g_workspace), "%s\\Scriptosyne\\volumes\\default", appdata ? appdata : ".");
 
+    g_icon_large = (HICON)LoadImageA(hInst, MAKEINTRESOURCEA(1), IMAGE_ICON, 64, 64, LR_DEFAULTCOLOR);
+    g_icon_small = (HICON)LoadImageA(hInst, MAKEINTRESOURCEA(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+
     WNDCLASSA wc;
     ZeroMemory(&wc, sizeof(wc));
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
+    wc.hIcon = g_icon_large;
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     wc.lpszClassName = "ScriptosyneWin32";
     RegisterClassA(&wc);
 
     g_hwnd = CreateWindowExA(
-        WS_EX_ACCEPTFILES, "ScriptosyneWin32", "Scriptosyne",
+        WS_EX_ACCEPTFILES, "ScriptosyneWin32", "Scriptosyne — As It Was Written",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 446, 470, NULL, NULL, hInst, NULL);
+    if (g_icon_large) SendMessageA(g_hwnd, WM_SETICON, ICON_BIG, (LPARAM)g_icon_large);
+    if (g_icon_small) SendMessageA(g_hwnd, WM_SETICON, ICON_SMALL, (LPARAM)g_icon_small);
 
     g_lbl_title = CreateWindowA("STATIC", "Scriptosyne", WS_VISIBLE | WS_CHILD, 80, 14, 340, 20, g_hwnd, NULL, hInst, NULL);
     g_lbl_sub = CreateWindowA("STATIC", "8 cm 1.46 GB DVD-RW", WS_VISIBLE | WS_CHILD, 80, 34, 340, 18, g_hwnd, NULL, hInst, NULL);

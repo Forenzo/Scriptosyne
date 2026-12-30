@@ -1,10 +1,13 @@
+pub mod archive_reader;
 pub mod capacity;
 pub mod classify;
+pub mod discovery;
 pub mod engine_rpc;
 pub mod fuse_worker;
 pub mod json;
 pub mod jxl;
 pub mod manifest;
+pub mod metadata;
 pub mod optical;
 pub mod optimizer;
 pub mod overlay;

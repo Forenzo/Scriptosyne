@@ -136,9 +136,11 @@ static int hex_val(char c) {
 
 static int start_worker(void) {
     const char *scs_bin = getenv("SCS_BIN");
+    const char *ro_archive = getenv("SCS_READONLY_ARCHIVE");
+    const char *cache_mb = getenv("SCS_CACHE_MB");
     const char *workspace = getenv("SCS_WORKSPACE");
-    if (!scs_bin || !workspace) {
-        fprintf(stderr, "scs-mount-fuse: SCS_BIN and SCS_WORKSPACE must be set\n");
+    if (!scs_bin || (!ro_archive && !workspace)) {
+        fprintf(stderr, "scs-mount-fuse: SCS_BIN and either SCS_READONLY_ARCHIVE or SCS_WORKSPACE must be set\n");
         return -1;
     }
     int to_child[2], from_child[2];
@@ -154,7 +156,12 @@ static int start_worker(void) {
         close(to_child[1]);
         close(from_child[0]);
         close(from_child[1]);
-        execlp(scs_bin, scs_bin, "--workspace", workspace, "fuse-worker", (char *)NULL);
+        if (ro_archive) {
+            execlp(scs_bin, scs_bin, "fuse-worker-ro", ro_archive,
+                   "--cache-mb", cache_mb ? cache_mb : "64", (char *)NULL);
+        } else {
+            execlp(scs_bin, scs_bin, "--workspace", workspace, "fuse-worker", (char *)NULL);
+        }
         _exit(127);
     }
     close(to_child[0]);

@@ -22,15 +22,15 @@ fi
 
 DIST_DIR="$ROOT_DIR/dist/linux"
 rm -rf "$DIST_DIR"
-mkdir -p "$DIST_DIR/bin" "$DIST_DIR/share/applications" "$DIST_DIR/share/mime/packages" "$DIST_DIR/share/icons/hicolor/scalable/apps"
+mkdir -p "$DIST_DIR/bin" "$DIST_DIR/share/applications" "$DIST_DIR/share/mime/packages" "$DIST_DIR/share/icons"
 
-CXXFLAGS="$(fltk-config --cxxflags)"
+CXXFLAGS="$(fltk-config --use-images --cxxflags)"
 if [[ "$STATIC_MODE" -eq 1 ]]; then
   echo "==> Compiling scriptosyne-gui with static FLTK linking..."
-  LDFLAGS="$(fltk-config --ldstaticflags)"
+  LDFLAGS="$(fltk-config --use-images --ldstaticflags)"
 else
   echo "==> Compiling scriptosyne-gui with dynamic FLTK linking..."
-  LDFLAGS="$(fltk-config --ldflags)"
+  LDFLAGS="$(fltk-config --use-images --ldflags)"
 fi
 
 # shellcheck disable=SC2086
@@ -43,7 +43,7 @@ cp target/release/scsc "$DIST_DIR/bin/scsc"
 [[ -f target/release/scs-mount-fuse ]] && cp target/release/scs-mount-fuse "$DIST_DIR/bin/scs-mount-fuse"
 cp gui/linux-fltk/scriptosyne.desktop "$DIST_DIR/share/applications/scriptosyne.desktop"
 cp gui/linux-fltk/scriptosyne-mime.xml "$DIST_DIR/share/mime/packages/scriptosyne.xml"
-cp assets/logo.svg "$DIST_DIR/share/icons/hicolor/scalable/apps/scriptosyne.svg"
+cp -R assets/icons/linux/hicolor "$DIST_DIR/share/icons/hicolor"
 
 echo ""
 echo "==> Packaged Linux distribution in $DIST_DIR"

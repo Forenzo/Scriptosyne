@@ -1,12 +1,27 @@
 # Scriptosyne
 
-![Scriptosyne official symbol](assets/logo.svg)
+<p align="center">
+  <img src="assets/brand/scriptosyne-emblem-512.png" alt="Scriptosyne — As It Was Written" width="240" />
+</p>
 
-**Adaptive Computational Storage Engine**
+**As It Was Written** — Adaptive Computational Storage Engine
 
 *Store intelligently. Reconstruct faithfully.*
 
 Scriptosyne is an experimental offline storage architecture targeting lossless capacity amplification, access acceleration and media longevity. Its initial research platform is **8 cm 1.46 GB DVD-RW** (targeted on **Apple Silicon M2, macOS 27, LG GP57EB40**, while preserving full **Linux compatibility**); the engine is intended to be medium-independent.
+
+## v0.3.0-alpha.1 · Native Optical Media Integration (Hardware-Validated Baseline)
+
+Physical hardware validation completed on **Apple MacBook Air M2, macOS 27, LG HL-DT-ST DVDRAM GP57EB40 (firmware RF01), 8 cm DVD-RW v2 (CMCW02, 716,192 sectors = 1,466,761,216 bytes)** with bit-perfect Generation 2 SHA-256 verification (`6f315c7d7fa64be7d397068f888b3f61d7cc5ec3cce9bc67d54d6c1762c81de8`). See [docs/HARDWARE_VALIDATION_REPORT.md](docs/HARDWARE_VALIDATION_REPORT.md).
+
+New in **v0.3.0-alpha.1** (25/25 automated tests passing, zero Cargo dependencies, `--locked --offline`):
+- **Native physical disc discovery & Open Archive/Disc (`src/discovery.rs`, `scs discover`, `scs open`)**: Detects inserted Scriptosyne media by validated `SCRIPTOSYNE/disc.scs` manifest (never volume name alone), distinguishes physical optical discs / mounted images / standalone `.scs` / workspaces, and opens archives read-only without copying or modifying sources.
+- **Direct read-only Finder mounting & bounded LRU cache (`src/archive_reader.rs`, `scs mount-ro`, `fuse/scs_fuse.c`)**: Mounts physical optical archives directly read-only with on-demand reconstruction, seekable Quick Look/thumbnail reads, concurrent-read safety, bounded LRU cache eviction (default 64 MiB), and explicit unexpected media removal detection.
+- **Centralized JPEG XL reconstruction (`src/jxl.rs`)**: Decodes via private `.jpg`-suffixed temp files with stderr capture, SHA-256 verification, and atomic publication to any arbitrary (including extensionless) destination path.
+- **Accurate optical capacity & AppleDouble metadata policies (`src/capacity.rs`, `src/metadata.rs`)**: Distinguishes physical DVD-RW capacity (`1,466,761,216 B`) from finalized UDF `0 B` free space, and adds `Preserve` (default) / `Normalize` / `ExcludeDisposable` policies that never silently drop non-empty resource forks.
+- **Coordinated ejection, explicit simulation isolation & portable reader (`src/engine_rpc.rs`, `scripts/package-portable-reader.sh`, [docs/PORTABLE_READER.md](docs/PORTABLE_READER.md), [docs/MANUAL_MACOS_CHECKLIST_V03.md](docs/MANUAL_MACOS_CHECKLIST_V03.md))**.
+
+Measured v0.3.0-alpha.1 performance (Linux x86_64, `benchmarks/measure_v03_perf.py`): `scsc` **389.7 KiB**, `scsr` **459.6 KiB**, `scs` **1,133.9 KiB**, engine startup **4.39 ms**, archive open **10.12 ms**, first reconstructed file + 2 cached seeks **23.12 ms**, peak active RSS **11.50 MiB**.
 
 ## v0.2.0-alpha.1 · Writable macOS & Linux Optical Storage Milestone
 

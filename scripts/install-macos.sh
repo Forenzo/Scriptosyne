@@ -29,8 +29,7 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 if ! command -v mkdwarfs >/dev/null 2>&1; then
-  echo "==> Installing DwarFS..."
-  brew tap mhx/dwarfs || true
+  echo "==> Installing DwarFS directly via Homebrew..."
   brew install dwarfs
 fi
 
@@ -56,7 +55,7 @@ fi
 
 if [[ -n "$FUSE_INC" && -d "$FUSE_LIB" ]]; then
   echo "==> Building scs-mount-fuse against macFUSE ($FUSE_INC)..."
-  cc -O2 -Wall -Wextra -DFUSE_USE_VERSION=26 \
+  cc -O2 -Wall -Wextra -DFUSE_USE_VERSION=26 -D_FILE_OFFSET_BITS=64 \
     -I"$FUSE_INC" -L"$FUSE_LIB" \
     fuse/scs_fuse.c -lfuse -lpthread \
     -o target/release/scs-mount-fuse

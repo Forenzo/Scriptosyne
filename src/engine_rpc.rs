@@ -10,6 +10,7 @@ use crate::{
     capacity::CapacityReport,
     check,
     classify::ImportMode,
+    discovery::{discover_default_media, discover_in_roots, inspect_open_target},
     json::{parse_json, JsonValue},
     manifest::{extract_v2_archive, try_read_manifest, MediaProfile},
     optical::{
@@ -28,14 +29,15 @@ use std::{
     collections::BTreeMap,
     io::{BufRead, Write},
     path::{Path, PathBuf},
+    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
 };
 
-pub const ENGINE_PROTOCOL_VERSION: &str = "1.0";
-pub const ENGINE_VERSION: &str = "0.2.0-alpha.1";
+pub const ENGINE_PROTOCOL_VERSION: &str = "1.1";
+pub const ENGINE_VERSION: &str = "0.3.0-alpha.1";
 
 /// Structured event emitter used to stream progress updates to frontends.
 pub type EventSink<'a> = &'a mut dyn FnMut(&JsonValue);
@@ -110,6 +112,8 @@ impl EngineSession {
 
         let resp = match cmd {
             "hello" => self.cmd_hello(id),
+            "discover_media" => self.cmd_discover_media(id, params),
+            "open_target" => self.cmd_open_target(id, params),
             "init" => self.cmd_init(id, params),
             "attach" => self.cmd_attach(id, params),
             "status" => self.cmd_status(id),
@@ -119,8 +123,10 @@ impl EngineSession {
             "extract" => self.cmd_extract(id, params, emit),
             "verify" => self.cmd_verify(id, params, emit),
             "commit" => self.cmd_commit(id, params, emit),
+            "discard_pending" => self.cmd_discard_pending(id),
             "recover" => self.cmd_recover(id),
             "eject" => self.cmd_eject(id, params),
+            "coordinated_eject" => self.cmd_coordinated_eject(id, params),
             "mount_info" => self.cmd_mount_info(id, params),
             other => err_response(id, "UNKNOWN_CMD", &format!("Unknown command '{other}'")),
         };
@@ -587,14 +593,27 @@ impl EngineSession {
         }
 
         // Safe full-disc rewriting fallback (always operational!)
+        let simulation = params
+            .and_then(|p| p.get("simulation"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let backend_kind = params
             .and_then(|p| p.get("backend"))
             .and_then(|v| v.as_str())
-            .unwrap_or(if cfg!(target_os = "macos") {
+            .unwrap_or(if simulation {
+                "sim"
+            } else if cfg!(target_os = "macos") {
                 "macos"
             } else {
                 "linux"
             });
+        if simulation && backend_kind != "sim" {
+            return err_response(
+                id,
+                "SIMULATION_POLICY_VIOLATION",
+                "Simulation mode is enabled and cannot invoke a physical recording backend",
+            );
+        }
         let device = params
             .and_then(|p| p.get("device"))
             .and_then(|v| v.as_str());
@@ -826,6 +845,169 @@ impl EngineSession {
             "workspace".into(),
             JsonValue::Str(self.workspace.to_string_lossy().into_owned()),
         );
+        ok_response(id, JsonValue::Object(d))
+    }
+
+    fn cmd_discover_media(&self, id: u64, params: Option<&JsonValue>) -> JsonValue {
+        let mount_roots = params
+            .and_then(|p| p.get("mount_roots"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(PathBuf::from))
+                    .collect::<Vec<_>>()
+            });
+        let ws_roots = params
+            .and_then(|p| p.get("workspace_roots"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(PathBuf::from))
+                    .collect::<Vec<_>>()
+            });
+
+        let items = match (mount_roots, ws_roots) {
+            (Some(mr), Some(wr)) => discover_in_roots(&mr, &wr),
+            (Some(mr), None) => discover_in_roots(&mr, &[]),
+            (None, Some(wr)) => discover_in_roots(&[], &wr),
+            (None, None) => discover_default_media(),
+        };
+        let arr = items.iter().map(|i| i.to_json()).collect();
+        let mut d = BTreeMap::new();
+        d.insert("media".into(), JsonValue::Array(arr));
+        d.insert("count".into(), JsonValue::Uint(items.len() as u64));
+        ok_response(id, JsonValue::Object(d))
+    }
+
+    fn cmd_open_target(&self, id: u64, params: Option<&JsonValue>) -> JsonValue {
+        let Some(target) = params.and_then(|p| p.get("path")).and_then(|v| v.as_str()) else {
+            return err_response(id, "INVALID_PARAMS", "Missing 'path'");
+        };
+        match inspect_open_target(Path::new(target)) {
+            Ok(item) => ok_response(id, item.to_json()),
+            Err(e) => err_response(id, "OPEN_FAILED", &e.to_string()),
+        }
+    }
+
+    fn cmd_discard_pending(&self, id: u64) -> JsonValue {
+        if self.recording_active {
+            return err_response(
+                id,
+                "RECORDING_ACTIVE",
+                "Cannot discard pending changes while recording is in progress",
+            );
+        }
+        let mut ov = match Overlay::open_existing(&self.workspace) {
+            Ok(o) => o,
+            Err(e) => return err_response(id, "WORKSPACE_UNINITIALIZED", &e.to_string()),
+        };
+        match ov.discard_pending() {
+            Ok(count) => {
+                let mut d = BTreeMap::new();
+                d.insert("discarded_count".into(), JsonValue::Uint(count as u64));
+                ok_response(id, JsonValue::Object(d))
+            }
+            Err(e) => err_response(id, "DISCARD_FAILED", &e.to_string()),
+        }
+    }
+
+    fn cmd_coordinated_eject(&self, id: u64, params: Option<&JsonValue>) -> JsonValue {
+        if self.recording_active {
+            return err_response(
+                id,
+                "UNSAFE_EJECT",
+                "Unsafe ejection blocked while recording is in progress",
+            );
+        }
+        let pending_action = params
+            .and_then(|p| p.get("pending_action"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("abort");
+        let virtual_mountpoint = params
+            .and_then(|p| p.get("mountpoint"))
+            .and_then(|v| v.as_str());
+        let volume_path = params
+            .and_then(|p| p.get("volume_path"))
+            .and_then(|v| v.as_str());
+        let simulation = params
+            .and_then(|p| p.get("simulation"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut retained_pending = false;
+        let mut discarded_pending = 0usize;
+
+        if let Ok(mut ov) = Overlay::open_existing(&self.workspace) {
+            if ov.has_pending_changes() {
+                match pending_action {
+                    "abort" => {
+                        return err_response(
+                            id,
+                            "UNCOMMITTED_CHANGES",
+                            "Pending changes exist; choose commit, retain, discard, or cancel",
+                        );
+                    }
+                    "retain" => {
+                        // Never discard pending changes merely because a disc is removed!
+                        retained_pending = true;
+                    }
+                    "discard" => {
+                        if let Ok(n) = ov.discard_pending() {
+                            discarded_pending = n;
+                        }
+                    }
+                    other => {
+                        return err_response(
+                            id,
+                            "INVALID_PARAMS",
+                            &format!("Unknown pending_action '{other}'"),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Step 1: Unmount virtual FUSE filesystem if supplied
+        let mut virtual_unmounted = false;
+        if let Some(mp) = virtual_mountpoint {
+            if !mp.is_empty() && Path::new(mp).exists() {
+                let status = if cfg!(target_os = "macos") {
+                    Command::new("diskutil").args(["unmount", mp]).status()
+                } else {
+                    Command::new("fusermount").args(["-u", mp]).status()
+                };
+                if let Ok(s) = status {
+                    virtual_unmounted = s.success();
+                }
+            }
+        }
+
+        // Step 2: Eject underlying physical optical volume unless in simulation mode
+        let mut physical_ejected = false;
+        if !simulation {
+            if let Some(vol) = volume_path {
+                if !vol.is_empty() {
+                    let status = if cfg!(target_os = "macos") {
+                        Command::new("diskutil").args(["eject", vol]).status()
+                    } else {
+                        Command::new("eject").arg(vol).status()
+                    };
+                    if let Ok(s) = status {
+                        physical_ejected = s.success();
+                    }
+                }
+            }
+        }
+
+        let mut d = BTreeMap::new();
+        d.insert("virtual_unmounted".into(), JsonValue::Bool(virtual_unmounted));
+        d.insert("physical_ejected".into(), JsonValue::Bool(physical_ejected));
+        d.insert("retained_pending".into(), JsonValue::Bool(retained_pending));
+        d.insert(
+            "discarded_pending".into(),
+            JsonValue::Uint(discarded_pending as u64),
+        );
+        d.insert("simulation".into(), JsonValue::Bool(simulation));
         ok_response(id, JsonValue::Object(d))
     }
 }

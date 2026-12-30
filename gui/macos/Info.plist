@@ -9,10 +9,14 @@
     <key>CFBundleIdentifier</key>
     <string>org.scriptosyne.app</string>
     <key>CFBundleVersion</key>
-    <string>0.2.0</string>
+    <string>0.3.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.0-alpha.1</string>
+    <string>0.3.0-alpha.1</string>
     <key>CFBundleExecutable</key>
+    <string>Scriptosyne</string>
+    <key>CFBundleIconFile</key>
+    <string>Scriptosyne</string>
+    <key>CFBundleIconName</key>
     <string>Scriptosyne</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
@@ -25,6 +29,8 @@
         <dict>
             <key>CFBundleTypeName</key>
             <string>Scriptosyne Optical Archive</string>
+            <key>CFBundleTypeIconFile</key>
+            <string>Scriptosyne</string>
             <key>CFBundleTypeRole</key>
             <string>Editor</string>
             <key>LSHandlerRank</key>
