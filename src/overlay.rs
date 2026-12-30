@@ -1231,6 +1231,26 @@ impl Overlay {
         Ok(())
     }
 
+    /// Clear pending changes and persist generation after a verified incremental ring commit.
+    pub fn finalize_incremental_commit(
+        &mut self,
+        new_generation: u64,
+        new_entries: BTreeMap<String, VisibleEntry>,
+    ) -> Result<()> {
+        self.base_manifest.generation = new_generation;
+        self.base_manifest.entries = new_entries;
+        self.state.base_generation = new_generation;
+        self.state.updated_at = now_unix();
+        self.delta = OverlayDelta::default();
+        self.persist_all()?;
+        self.append_journal(
+            "incremental_commit_finalized",
+            &format!("generation={new_generation}"),
+        )?;
+        self.gc_blobs();
+        Ok(())
+    }
+
     fn gc_blobs(&self) {
         let mut live: BTreeSet<String> = BTreeSet::new();
         for entry in self.delta.staged.values() {

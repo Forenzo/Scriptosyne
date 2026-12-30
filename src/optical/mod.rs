@@ -3,8 +3,11 @@
 //! Separates the recording backend from the storage engine so incremental
 //! sector-level DVD-RW writing can replace full-disc rewriting later.
 
+pub mod block_device;
 pub mod incremental;
 pub mod iso;
+pub mod mmc;
+pub mod rings;
 
 use crate::{
     json::{parse_json, JsonValue},

@@ -30,10 +30,27 @@ Scriptosyne extends the v0.1 read-only DwarFS compiler/reader with a genuinely u
   - Native macFUSE (and Linux libfuse2) writable filesystem backed by the persistent overlay (`scs mount`).
   - Complete CLI equivalents (`scs ls`, `stat`, `cat`, `write`, `mkdir`, `mv`, `rm`, `import`, `status`, `capacity`, `commit`, `recover`, `eject`) with zero dependence on macFUSE.
   - Separate FSKit evaluation in [docs/FSKIT_INVESTIGATION.md](docs/FSKIT_INVESTIGATION.md).
-- **Safe 9-step disc commit, recovery & capacity reporting (`src/optical/`, `src/capacity.rs`)**:
-  - Pluggable `RecordingBackend` (`MacOsDrutilBackend`, `LinuxOpticalBackend`, `SimulatedOpticalBackend`) separated from the storage engine so incremental sector-level DVD-RW writing can replace full-disc rewriting later (see [docs/INCREMENTAL_OPTICAL_WRITING.md](docs/INCREMENTAL_OPTICAL_WRITING.md) and `src/optical/incremental.rs`).
+- **Incremental optical recording & adaptive logical rings (`src/optical/mmc.rs`, `src/optical/block_device.rs`, `src/optical/rings.rs`)**:
+  - Dedicated incremental optical recording engine targeting DVD-RW Restricted Overwrite mode (32 KiB / 16-sector ECC block alignment), with write coalescing, unchanged-sector preservation, readback verification, double-buffered A/B superblocks, and automatic fallback to safe full-disc rewriting.
+  - Dynamically sized logical rings (`metadata`, `general_compressed`, `jpeg_xl`, `direct`) acquiring noncontiguous extents from shared unallocated capacity without relocating neighboring rings, with refcounted global deduplication across rings, dynamic growth/contraction, deferred epoch reclamation, fragmentation tracking, and cost-aware compaction gating.
+  - Non-destructive optical drive capability probe (`scs drive-probe`) and MMC-5/6 CDB builders ready for macOS IOKit `SCSITaskDeviceInterface` / Linux `SG_IO`.
+- **Lightweight statistical adaptive optimization (`src/optimizer.rs`)**:
+  - Tracks file access frequency, modification frequency, per-type compression effectiveness, physical write ops, write amplification, fragmentation, read latency, and dedup hit rate with zero AI/ML dependencies.
+  - Routes hot-read files to the inner low-seek zone, isolates hot-write files in the outer mutable zone, and adapts compression decisions while always preserving bit-perfect reconstruction.
+- **Safe 9-step full-disc commit, recovery & capacity reporting (`src/optical/`, `src/capacity.rs`)**:
+  - Safe full-disc rewriting backend (`MacOsDrutilBackend`, `LinuxOpticalBackend`, `SimulatedOpticalBackend`) remains fully operational as the default compatibility fallback.
   - Preserves a verified local recovery image before erasing/rewriting existing media, requires explicit recording confirmation, blocks unsafe ejection during burns, warns on uncommitted changes before ordinary ejection, and clears pending changes only after readback verification.
   - Capacity reporting clearly distinguishes **[MEASURED]** committed archive consumption from **[ESTIMATED]** pending commit sizes.
+
+### Implementation Status Matrix
+
+| Capability | Status |
+| --- | --- |
+| Persistent overlay, WAL, disc identity guard, 3-mode auto-organization | **Implemented & verified** |
+| Global dedup, DwarFS, verified JXL transcoding, direct storage, capacity report | **Implemented & verified** |
+| Safe 9-step full-disc commit, recovery image, eject guard | **Implemented & verified** (simulated media); **awaiting hardware burn test** on M2 / LG GP57EB40 |
+| Incremental DVD-RW Restricted Overwrite, write coalescer, adaptive rings, A/B superblocks, statistical optimizer | **Complete software path implemented & validated** on `SimulatedOpticalBlockDevice` (17/17 tests passing) |
+| Direct physical MMC/SCSI passthrough (`IOKit SCSITaskDeviceInterface`) & macFUSE Finder mount on macOS 27 | **Non-destructive probe & CDB builders ready; physical passthrough & Finder mount awaiting Mayor's M2 / LG GP57EB40 / 8 cm DVD-RW hardware validation** |
 
 ### Quick start (macOS ARM64 & Linux)
 

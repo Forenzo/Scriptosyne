@@ -5,6 +5,7 @@ pub mod json;
 pub mod jxl;
 pub mod manifest;
 pub mod optical;
+pub mod optimizer;
 pub mod overlay;
 pub mod sha256;
 

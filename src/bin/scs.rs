@@ -5,13 +5,18 @@
 //! optical disc commits, interrupted-operation recovery, and safe ejection.
 
 use scriptosyne::{
-    capacity::CapacityReport,
+    capacity::{fmt_bytes, CapacityReport},
     classify::ImportMode,
     fuse_worker::run_stdio_worker,
     manifest::{EntryKind, MediaProfile},
     optical::{
-        execute_safe_commit, recover_interrupted_commit, safe_eject, CommitOptions,
-        LinuxOpticalBackend, MacOsDrutilBackend, RecordingBackend, SimulatedOpticalBackend,
+        block_device::SimulatedOpticalBlockDevice,
+        execute_safe_commit,
+        mmc::probe_host_optical_drive,
+        recover_interrupted_commit,
+        rings::IncrementalRingEngine,
+        safe_eject, CommitOptions, LinuxOpticalBackend, MacOsDrutilBackend, RecordingBackend,
+        SimulatedOpticalBackend,
     },
     overlay::Overlay,
     Result,
@@ -55,7 +60,13 @@ Capacity, Commit, Recovery & Ejection:
   capacity [--json]
       Report measured archive consumption and estimated pending commit size.
   commit [--backend macos|linux|sim] [--device DEV|SIM_FILE] [--archive-dir DIR] [--confirm-record]
-      Execute the 9-step safe optical disc commit workflow.
+      Execute the safe 9-step full-disc optical commit workflow (compatibility fallback).
+  commit-incremental --sim-block-device FILE [--confirm-record]
+      Execute an incremental DVD-RW Restricted Overwrite commit using adaptive logical rings.
+  rings --sim-block-device FILE
+      Inspect adaptive logical ring extents, fragmentation, compaction advice, and optimizer telemetry.
+  drive-probe [--device DEV]
+      Non-destructively probe optical drive capabilities and DVD-RW recording mode.
   recover
       Inspect and recover from an interrupted commit transaction.
   eject [--backend macos|linux|sim] [--device DEV|SIM_FILE] [--force]
@@ -104,6 +115,9 @@ fn main() -> Result {
         "import" => cmd_import(&ws_dir, rest),
         "capacity" => cmd_capacity(&ws_dir, rest),
         "commit" => cmd_commit(&ws_dir, rest),
+        "commit-incremental" => cmd_commit_incremental(&ws_dir, rest),
+        "rings" => cmd_rings(rest),
+        "drive-probe" => cmd_drive_probe(rest),
         "recover" => cmd_recover(&ws_dir),
         "eject" => cmd_eject(&ws_dir, rest),
         "mount" => cmd_mount(&ws_dir, rest),
@@ -536,3 +550,194 @@ fn cmd_mount(ws: &Path, args: &[String]) -> Result {
     }
     Ok(())
 }
+
+fn cmd_drive_probe(args: &[String]) -> Result {
+    let mut device: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--device" => {
+                i += 1;
+                device = Some(args.get(i).ok_or("--device requires a value")?.clone());
+            }
+            other => return Err(format!("Unknown option for drive-probe: {other}").into()),
+        }
+        i += 1;
+    }
+    let caps = probe_host_optical_drive(device.as_deref());
+    println!("Optical Drive Capability Probe (Non-Destructive)");
+    println!("  Drive:               {}", caps.vendor_model);
+    println!("  Device:              {}", caps.device_path);
+    println!("  Media present:       {}", caps.media_present);
+    println!("  Recording mode:      {}", caps.recording_mode.as_str());
+    println!(
+        "  Restricted Overwrite:{}",
+        if caps.supports_restricted_overwrite_feature {
+            " supported"
+        } else {
+            " not detected"
+        }
+    );
+    println!(
+        "  Writable capacity:   {} ({} sectors, {}-sector ECC blocks)",
+        fmt_bytes(caps.capacity_bytes()),
+        caps.total_sectors,
+        caps.ecc_block_sectors
+    );
+    println!(
+        "  Incremental ready:   {}",
+        if caps.can_write_incrementally() {
+            "yes"
+        } else {
+            "no (safe full-disc fallback active)"
+        }
+    );
+    println!("  Notes:               {}", caps.notes);
+    Ok(())
+}
+
+fn cmd_commit_incremental(ws: &Path, args: &[String]) -> Result {
+    let mut sim_device: Option<PathBuf> = None;
+    let mut confirm_record = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sim-block-device" => {
+                i += 1;
+                sim_device = Some(PathBuf::from(
+                    args.get(i).ok_or("--sim-block-device requires a path")?,
+                ));
+            }
+            "--confirm-record" => confirm_record = true,
+            other => return Err(format!("Unknown option for commit-incremental: {other}").into()),
+        }
+        i += 1;
+    }
+    if !confirm_record {
+        return Err("Explicit confirmation required: pass --confirm-record".into());
+    }
+    let dev_path = sim_device.ok_or(
+        "Usage: scs commit-incremental --sim-block-device PATH --confirm-record (physical DVD-RW incremental writes await authorized hardware validation; use `scs commit` for safe full-disc recording)",
+    )?;
+
+    let mut overlay = Overlay::open_existing(ws)?;
+    let mut dev = if dev_path.is_file() {
+        SimulatedOpticalBlockDevice::open_existing(dev_path)?
+    } else {
+        SimulatedOpticalBlockDevice::create(dev_path, overlay.state.media.capacity_bytes)?
+    };
+
+    let mut engine = match IncrementalRingEngine::open_and_recover(&mut dev) {
+        Ok(e) => e,
+        Err(_) => IncrementalRingEngine::format_new(
+            &mut dev,
+            &overlay.state.disc_id,
+            &overlay.state.volume_label,
+        )?,
+    };
+
+    let rep = engine.commit_incremental(&mut dev, &mut overlay)?;
+    println!("Incremental ring commit verified and completed!");
+    println!(
+        "  Generation:              {} (Superblock Slot {})",
+        rep.generation,
+        if rep.active_superblock_slot == 0 { "A" } else { "B" }
+    );
+    println!(
+        "  Logical bytes modified:  {}",
+        fmt_bytes(rep.logical_bytes_modified)
+    );
+    println!(
+        "  Physical bytes written:  {}",
+        fmt_bytes(rep.physical_bytes_rewritten)
+    );
+    println!(
+        "  Physical write ops:      {} (coalesced runs: {})",
+        rep.physical_write_ops, rep.coalesced_runs
+    );
+    println!(
+        "  Write amplification:     {:.2}x",
+        rep.write_amplification_ratio
+    );
+    println!(
+        "  Objects:                 {} reused (dedup), {} newly written",
+        rep.dedup_reused_objects, rep.newly_written_objects
+    );
+    println!("  Reclaimed sectors:       {}", rep.reclaimed_sectors);
+    println!(
+        "  Fragmentation:           {:.1}% ({} free fragments)",
+        rep.fragmentation.fragmentation_ratio * 100.0,
+        rep.fragmentation.free_fragments
+    );
+    println!(
+        "  Compaction advice:       {}",
+        rep.fragmentation.compaction_advice.reason
+    );
+    Ok(())
+}
+
+fn cmd_rings(args: &[String]) -> Result {
+    let mut sim_device: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sim-block-device" => {
+                i += 1;
+                sim_device = Some(PathBuf::from(
+                    args.get(i).ok_or("--sim-block-device requires a path")?,
+                ));
+            }
+            other => return Err(format!("Unknown option for rings: {other}").into()),
+        }
+        i += 1;
+    }
+    let dev_path = sim_device.ok_or("Usage: scs rings --sim-block-device PATH")?;
+    let mut dev = SimulatedOpticalBlockDevice::open_existing(dev_path)?;
+    let engine = IncrementalRingEngine::open_and_recover(&mut dev)?;
+    let frag = engine.index.fragmentation_report();
+
+    println!(
+        "Scriptosyne Adaptive Logical Rings — {} ({})",
+        engine.superblock.volume_label, engine.superblock.disc_id
+    );
+    println!(
+        "Generation: {} | Active Superblock: Slot {} | Entries: {}",
+        engine.superblock.generation,
+        if engine.superblock.active_slot == 0 { "A" } else { "B" },
+        engine.index.entries.len()
+    );
+    println!("\nDynamic Ring Allocation:");
+    for r in &frag.per_ring {
+        println!(
+            "  {:20} {:>6} extents | {:>6} objects | {}",
+            r.ring.as_str(),
+            r.extent_count,
+            r.object_count,
+            fmt_bytes(r.allocated_bytes)
+        );
+    }
+    println!(
+        "  {:20} {:>6} frags   | largest contiguous: {} sectors | free: {}",
+        "unallocated_shared",
+        frag.free_fragments,
+        frag.largest_contiguous_free_sectors,
+        fmt_bytes(frag.free_sectors * 2048)
+    );
+    println!("\nAdaptive Optimizer Telemetry:");
+    println!(
+        "  Total physical writes:   {} ops ({})",
+        engine.index.optimizer.total_physical_write_ops,
+        fmt_bytes(engine.index.optimizer.total_physical_bytes_written)
+    );
+    println!(
+        "  Write amplification:     {:.2}x",
+        engine.index.optimizer.write_amplification()
+    );
+    println!(
+        "  Dedup hit rate:          {:.1}%",
+        engine.index.optimizer.dedup_hit_rate() * 100.0
+    );
+    println!("  Compaction advice:       {}", frag.compaction_advice.reason);
+    Ok(())
+}
+
