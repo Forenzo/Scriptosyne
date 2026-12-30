@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Scriptosyne
+GenericName=Optical Storage Utility
+Comment=Bit-perfect writable optical storage and archive utility
+Exec=scriptosyne-gui %f
+Icon=scriptosyne
+Terminal=false
+Categories=Utility;Archiving;System;
+MimeType=application/x-scriptosyne-archive;
+StartupNotify=true

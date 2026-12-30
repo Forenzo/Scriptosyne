@@ -1,5 +1,6 @@
 pub mod capacity;
 pub mod classify;
+pub mod engine_rpc;
 pub mod fuse_worker;
 pub mod json;
 pub mod jxl;

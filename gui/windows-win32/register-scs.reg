@@ -1,0 +1,11 @@
+Windows Registry Editor Version 5.00
+
+; Associates .scs Scriptosyne Optical Archives with Scriptosyne.exe for Explorer double-click
+[HKEY_CURRENT_USER\Software\Classes\.scs]
+@="Scriptosyne.Archive"
+
+[HKEY_CURRENT_USER\Software\Classes\Scriptosyne.Archive]
+@="Scriptosyne Optical Storage Archive"
+
+[HKEY_CURRENT_USER\Software\Classes\Scriptosyne.Archive\shell\open\command]
+@="\"C:\\Program Files\\Scriptosyne\\Scriptosyne.exe\" \"%1\""
