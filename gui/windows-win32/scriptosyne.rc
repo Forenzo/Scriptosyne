@@ -1,0 +1,2 @@
+/* Native Windows resource script embedding the multi-resolution Scriptosyne emblem icon */
+1 ICON "../../assets/icons/Scriptosyne.ico"

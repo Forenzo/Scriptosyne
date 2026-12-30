@@ -506,10 +506,10 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 11) {
-            // Header with official Scriptosyne symbol & status badges
+            // Header with official Scriptosyne emblem & status badges
             HStack(spacing: 12) {
-                ScriptosyneSymbolView(color: .primary)
-                    .frame(width: 54, height: 40)
+                ScriptosyneSymbolView()
+                    .frame(width: 58, height: 58)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(vm.discName).font(.headline)
@@ -686,5 +686,28 @@ struct ScriptosyneMacApp: App {
                 }
         }
         .windowResizability(.contentSize)
+        .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About Scriptosyne") {
+                    let credits = NSAttributedString(
+                        string: "As It Was Written\nStore intelligently. Reconstruct faithfully.\n\nAdaptive Computational Optical Storage Engine",
+                        attributes: [
+                            .font: NSFont.systemFont(ofSize: 11),
+                            .foregroundColor: NSColor.secondaryLabelColor
+                        ]
+                    )
+                    var options: [NSApplication.AboutPanelOptionKey: Any] = [
+                        .applicationName: "Scriptosyne",
+                        .applicationVersion: "0.3.0-alpha.1",
+                        .credits: credits
+                    ]
+                    if let url = Bundle.main.url(forResource: "ScriptosyneEmblem", withExtension: "png"),
+                       let img = NSImage(contentsOf: url) {
+                        options[.applicationIcon] = img
+                    }
+                    NSApp.orderFrontStandardAboutPanel(options: options)
+                }
+            }
+        }
     }
 }

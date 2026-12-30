@@ -1,10 +1,12 @@
 # Scriptosyne Cross-Platform Graphical Utility
 
+**As It Was Written** · *Store intelligently. Reconstruct faithfully.*
+
 **Guiding Principle:** *One storage engine, several native faces.*
 
 ![Scriptosyne macOS UI preview](screenshots/scriptosyne-macos-ui.jpg)
 
-All three platform frontends share a compact, Keka-inspired layout using the official Scriptosyne symbol (`assets/logo.svg`), communicating exclusively with the shared Rust engine (`scs --workspace <DIR> gui-engine`) via the versioned JSON-RPC v1.0 stdio protocol ([ENGINE_PROTOCOL.md](ENGINE_PROTOCOL.md)). No compression, allocation, deduplication, or optical recording logic is duplicated in any frontend.
+All three platform frontends share a compact, Keka-inspired layout featuring the official Scriptosyne emblem (`assets/brand/scriptosyne-emblem-master.png`, native `Scriptosyne.icns`, `Scriptosyne.ico`, and freedesktop `hicolor` PNG icons), communicating exclusively with the shared Rust engine (`scs --workspace <DIR> gui-engine`) via the versioned JSON-RPC v1.1 stdio protocol ([ENGINE_PROTOCOL.md](ENGINE_PROTOCOL.md)). No compression, allocation, deduplication, or optical recording logic is duplicated in any frontend.
 
 ---
 

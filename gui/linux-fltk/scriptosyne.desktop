@@ -2,7 +2,7 @@
 Type=Application
 Name=Scriptosyne
 GenericName=Optical Storage Utility
-Comment=Bit-perfect writable optical storage and archive utility
+Comment=As It Was Written — Store intelligently. Reconstruct faithfully.
 Exec=scriptosyne-gui %f
 Icon=scriptosyne
 Terminal=false

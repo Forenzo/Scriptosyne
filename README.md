@@ -1,8 +1,10 @@
 # Scriptosyne
 
-![Scriptosyne official symbol](assets/logo.svg)
+<p align="center">
+  <img src="assets/brand/scriptosyne-emblem-512.png" alt="Scriptosyne — As It Was Written" width="240" />
+</p>
 
-**Adaptive Computational Storage Engine**
+**As It Was Written** — Adaptive Computational Storage Engine
 
 *Store intelligently. Reconstruct faithfully.*
 
