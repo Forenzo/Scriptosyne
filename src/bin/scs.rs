@@ -7,6 +7,7 @@
 use scriptosyne::{
     capacity::{fmt_bytes, CapacityReport},
     classify::ImportMode,
+    engine_rpc::run_gui_engine_stdio,
     fuse_worker::run_stdio_worker,
     manifest::{EntryKind, MediaProfile},
     optical::{
@@ -125,6 +126,7 @@ fn main() -> Result {
             let mut overlay = Overlay::open_existing(&ws_dir)?;
             run_stdio_worker(&mut overlay)
         }
+        "gui-engine" => run_gui_engine_stdio(ws_dir),
         other => Err(format!("Unknown command '{other}'. Run `scs --help`.").into()),
     }
 }

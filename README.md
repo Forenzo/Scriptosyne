@@ -42,6 +42,13 @@ Scriptosyne extends the v0.1 read-only DwarFS compiler/reader with a genuinely u
   - Preserves a verified local recovery image before erasing/rewriting existing media, requires explicit recording confirmation, blocks unsafe ejection during burns, warns on uncommitted changes before ordinary ejection, and clears pending changes only after readback verification.
   - Capacity reporting clearly distinguishes **[MEASURED]** committed archive consumption from **[ESTIMATED]** pending commit sizes.
 
+- **Lightweight cross-platform graphical utility (`gui/`, `src/engine_rpc.rs`)**:
+  - Compact, Keka-inspired native frontends sharing one Rust storage engine over a versioned JSON-RPC v1.0 stdio protocol ([docs/ENGINE_PROTOCOL.md](docs/ENGINE_PROTOCOL.md)):
+    - **macOS** (`gui/macos/`): Native SwiftUI/AppKit packaged as `Scriptosyne.app` (`./scripts/package-macos-app.sh`).
+    - **Linux** (`gui/linux-fltk/`): Native FLTK (X11/Wayland, dynamic or `--static` via `./scripts/package-linux-gui.sh`) with XDG `.desktop`/`.scs` MIME integration.
+    - **Windows** (`gui/windows-win32/`): Native Win32 controls (`.\scripts\package-windows-gui.ps1`) with `.scs` Explorer association and optional WinFsp mounting.
+  - See [docs/GUI_GUIDE.md](docs/GUI_GUIDE.md) for UI preview, measured resource footprint, and validation status.
+
 ### Implementation Status Matrix
 
 | Capability | Status |
